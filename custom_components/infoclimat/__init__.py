@@ -1,7 +1,8 @@
 """The Infoclimat integration."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import json
 import urllib.parse
-import async_timeout
+import asyncio
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -10,6 +11,55 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 import homeassistant.util.dt as dt_util
 
 from .const import DOMAIN, LOGGER, DEFAULT_SCAN_INTERVAL, CONF_TOKEN, CONF_STATION_ID
+
+def _round1(value) -> float:
+    return round(float(value), 1)
+
+
+def _to_int(value) -> int:
+    return int(round(float(value)))
+
+
+# Sensor key -> (Infoclimat API fields, in order of preference, cast).
+# Field names and units come from the "metadata" block of the API (version=2).
+SENSOR_FIELDS = {
+    "temperature": (["temperature"], _round1),            # °C
+    "humidite": (["humidite"], _to_int),                  # %
+    "point_de_rosee": (["point_de_rosee"], _round1),      # °C
+    "pression": (["pression"], _round1),                  # hPa, sea level
+    "vent_moyen": (["vent_moyen"], _round1),              # km/h
+    # StatIC stations report 10 min gusts, synoptic stations report vent_rafales
+    "vent_rafales": (["vent_rafales_10min", "vent_rafales"], _round1),  # km/h
+    "direction_vent": (["vent_direction"], _to_int),      # degrees
+    "pluie_1h": (["pluie_1h"], _round1),                  # mm over the last hour
+    "pluie_cumul": (["pluie_cumul_0h"], _round1),         # mm since midnight
+    "pluie_intensite": (["pluie_intensite"], _round1),    # mm/h
+    # The API names solar radiation "uv" (W/m²); "radiations" is the same quantity
+    "rayonnement_solaire": (["radiations", "uv"], _round1),  # W/m²
+}
+
+# Physically plausible bounds per sensor: anything outside is treated as a
+# sensor fault (or a sentinel value) and ignored rather than reported.
+VALID_RANGES = {
+    "temperature": (-60, 60),
+    "humidite": (0, 100),
+    "point_de_rosee": (-70, 50),
+    "pression": (850, 1100),
+    "vent_moyen": (0, 400),
+    "vent_rafales": (0, 500),
+    "direction_vent": (0, 360),
+    "pluie_1h": (0, 300),
+    "pluie_cumul": (0, 2000),
+    "pluie_intensite": (0, 1000),
+    "rayonnement_solaire": (0, 1500),
+}
+
+# Oldest value (relative to the latest observation) a sensor may still report
+MAX_FIELD_AGE = timedelta(hours=2)
+
+# Beyond this, the station is considered not reporting: no value is better
+# than an old value presented as current.
+MAX_OBSERVATION_AGE = timedelta(hours=3)
 
 PLATFORMS = ["sensor"]
 
@@ -62,130 +112,117 @@ class InfoclimatDataUpdateCoordinator(DataUpdateCoordinator):
 
         url = (
             "https://www.infoclimat.fr/opendata/?"
-            "method=get&format=json&"
+            "version=2&method=get&format=json&"
             f"stations[]={urllib.parse.quote(self.station_id)}&"
             f"start={start_str}&end={end_str}&"
             f"token={urllib.parse.quote(self.token)}"
         )
 
         try:
-            async with async_timeout.timeout(15):
+            async with asyncio.timeout(15):
                 response = await self.session.get(url)
-                if response.status != 200:
-                    raise UpdateFailed(f"Error fetching data from Infoclimat: HTTP status {response.status}")
-                
+                status = response.status
                 text_response = await response.text()
-                if "Could not authenticate" in text_response:
-                    raise UpdateFailed("Infoclimat authentication failed. Please check your token.")
-                
-                data = await response.json()
         except Exception as err:
             raise UpdateFailed(f"Communication error with Infoclimat API: {err}") from err
+
+        if status != 200:
+            raise UpdateFailed(f"Error fetching data from Infoclimat: HTTP status {status}")
+        if "Could not authenticate" in text_response:
+            raise UpdateFailed("Infoclimat authentication failed. Please check your token.")
+        if "Wrong ip address" in text_response:
+            raise UpdateFailed(
+                "Infoclimat rejected the request: this token is bound to another IP address."
+            )
+
+        try:
+            data = json.loads(text_response)
+        except ValueError as err:
+            raise UpdateFailed(
+                f"Invalid JSON received from Infoclimat: {text_response[:200]!r}"
+            ) from err
 
         if not isinstance(data, dict):
             raise UpdateFailed("Invalid response format received from Infoclimat")
 
-        # Parse observations keys (date-time strings in the format YYYY-MM-DD HH:MM:SS)
-        obs_keys = []
-        for key in data.keys():
-            try:
-                # Validate key is a valid timestamp
-                datetime.strptime(key, "%Y-%m-%d %H:%M:%S")
-                obs_keys.append(key)
-            except ValueError:
-                continue
+        # Observations live under hourly[<station_id>] as a list of records:
+        # {"dh_utc": "YYYY-MM-DD HH:MM:SS", "temperature": -1.2, "pression": 1032.9, ...}
+        hourly = data.get("hourly") or {}
+        observations = [
+            obs for obs in hourly.get(self.station_id) or []
+            if isinstance(obs, dict) and obs.get("dh_utc")
+        ]
 
-        if not obs_keys:
-            raise UpdateFailed(f"No observations found in response for station {self.station_id}")
+        if not observations:
+            api_errors = "; ".join(str(e) for e in data.get("errors") or [])
+            message = (
+                f"No observations returned by Infoclimat for station {self.station_id} "
+                f"between {start_str} and {end_str}"
+            )
+            if api_errors:
+                message += f" (API: {api_errors})"
+            else:
+                message += " (the station may be offline)"
+            raise UpdateFailed(message)
 
-        # Sort chronologically to get the latest observation
-        obs_keys.sort()
-        latest_key = obs_keys[-1]
-        latest_obs = data[latest_key]
+        observations.sort(key=lambda obs: obs["dh_utc"])
+        latest_time = self._parse_utc(observations[-1]["dh_utc"])
+        if dt_util.utcnow() - latest_time > MAX_OBSERVATION_AGE:
+            raise UpdateFailed(
+                f"Station {self.station_id} is not reporting: latest Infoclimat "
+                f"observation is from {observations[-1]['dh_utc']} UTC"
+            )
 
-        LOGGER.debug("Latest Infoclimat observation for %s is from %s: %s", self.station_id, latest_key, latest_obs)
+        LOGGER.debug(
+            "Latest Infoclimat observation for %s is from %s UTC: %s",
+            self.station_id, observations[-1]["dh_utc"], observations[-1],
+        )
 
-        # Parse and sanitize fields dynamically
+        # Values are already in the units announced by the API metadata
+        # (°C, hPa, %, km/h, degrees, mm). Some fields are only reported at
+        # some timestamps (e.g. pluie_1h on the hour), so each sensor takes the
+        # most recent non-null value no older than MAX_FIELD_AGE.
         parsed_data = {}
+        for sensor_key, (api_keys, cast) in SENSOR_FIELDS.items():
+            value = self._latest_value(sensor_key, observations, api_keys, cast, latest_time)
+            if value is not None:
+                parsed_data[sensor_key] = value
 
-        # 1. Temperature (Kelvin -> Celsius conversion)
-        temp_val = self._get_nested(latest_obs, "temperature", ["2m", "sol"])
-        if temp_val is not None:
-            val = float(temp_val)
-            if val > 200:  # Convert Kelvin to Celsius
-                val = val - 273.15
-            parsed_data["temperature"] = round(val, 1)
-
-        # 2. Humidity
-        humi_val = self._get_nested(latest_obs, "humidite", ["2m"])
-        if humi_val is not None:
-            parsed_data["humidite"] = int(humi_val)
-
-        # 3. Pressure (Pa -> hPa conversion)
-        pres_val = self._get_nested(latest_obs, "pression", ["niveau_de_la_mer"])
-        if pres_val is not None:
-            val = float(pres_val)
-            if val > 5000:  # Convert Pa to hPa
-                val = val / 100.0
-            parsed_data["pression"] = round(val, 1)
-
-        # 4. Wind speed (m/s -> km/h conversion)
-        wind_val = self._get_nested(latest_obs, "vent_moyen", ["10m"])
-        if wind_val is not None:
-            val = float(wind_val)
-            parsed_data["vent_moyen"] = round(val * 3.6, 1)
-
-        # 5. Wind gusts (m/s -> km/h conversion)
-        gusts_val = self._get_nested(latest_obs, "vent_rafales", ["10m"])
-        if gusts_val is not None:
-            val = float(gusts_val)
-            parsed_data["vent_rafales"] = round(val * 3.6, 1)
-
-        # 6. Wind direction
-        dir_val = self._get_nested(latest_obs, "vent_direction", ["10m", "direction_vent", "direction"])
-        if dir_val is not None:
-            parsed_data["direction_vent"] = int(dir_val)
-
-        # 7. Rain cumulative (mm)
-        rain_val = self._get_nested(latest_obs, "pluie", ["cumul", "total", "3h", "1h", "24h"])
-        if rain_val is not None:
-            parsed_data["pluie_cumul"] = round(float(rain_val), 1)
-
-        # 8. Rain intensity (mm/h)
-        rain_int = self._get_nested(latest_obs, "pluie_intensite", ["intensite", "directe"])
-        if rain_int is not None:
-            parsed_data["pluie_intensite"] = round(float(rain_int), 1)
-        elif rain_val is not None:
-            # Fallback if intensity is not present but rain is 0
-            parsed_data["pluie_intensite"] = 0.0
-
-        # 9. Solar radiation (W/m²)
-        solar_val = self._get_nested(latest_obs, "radiation_solaire", ["solaire", "sol", "rayonnement", "glob", "irradiance"])
-        if solar_val is not None:
-            parsed_data["rayonnement_solaire"] = round(float(solar_val), 1)
+        if not parsed_data:
+            raise UpdateFailed(
+                f"Infoclimat observations for station {self.station_id} contain no usable values"
+            )
 
         return parsed_data
 
-    def _get_nested(self, obs: dict, primary_key: str, subkeys: list) -> float:
-        """Helper to get nested values from JSON response."""
-        # Check if the primary key exists
-        if primary_key not in obs:
-            # Try keys that contain the primary key
-            fallback_key = next((k for k in obs.keys() if primary_key in k), None)
-            if fallback_key:
-                primary_key = fallback_key
-            else:
-                return None
+    def _latest_value(self, sensor_key, observations, api_keys, cast, latest_time):
+        """Return the most recent valid value among api_keys, or None.
 
-        val = obs[primary_key]
-        if isinstance(val, dict):
-            # Try specified subkeys
-            for sk in subkeys:
-                if sk in val:
-                    return val[sk]
-            # If subkeys not found, take the first value
-            if val:
-                return next(iter(val.values()))
-            return None
-        
-        return val
+        Null, unparsable and out-of-range values are skipped; values older than
+        MAX_FIELD_AGE relative to the latest observation are never returned.
+        """
+        low, high = VALID_RANGES[sensor_key]
+        for obs in reversed(observations):
+            if latest_time - self._parse_utc(obs["dh_utc"]) > MAX_FIELD_AGE:
+                return None
+            for api_key in api_keys:
+                raw = obs.get(api_key)
+                if raw is None:
+                    continue
+                try:
+                    value = cast(raw)
+                except (TypeError, ValueError):
+                    LOGGER.debug("Ignoring unparsable %s value %r", api_key, raw)
+                    continue
+                if not low <= value <= high:
+                    LOGGER.debug(
+                        "Ignoring out-of-range %s value %r at %s", api_key, raw, obs["dh_utc"]
+                    )
+                    continue
+                return value
+        return None
+
+    @staticmethod
+    def _parse_utc(value: str) -> datetime:
+        """Parse an Infoclimat dh_utc timestamp."""
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)

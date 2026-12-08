@@ -23,10 +23,7 @@
 
 - 🚀 **Configuration Simplifiée (Config Flow)** : Installation et authentification directes via l'interface utilisateur de Home Assistant.
 - ⚡ **Mises à jour intelligentes (DataUpdateCoordinator)** : Toutes les entités d'une même station sont mises à jour en un seul appel API toutes les 10 minutes (respect strict de la charte *fair-use* d'Infoclimat).
-- 🌡️ **Conversions et calibrages automatiques** :
-  - Températures converties automatiquement de Kelvin à Celsius (°C).
-  - Pressions converties automatiquement de Pascals à Hectopascals (hPa).
-  - Vitesses de vent converties de m/s à km/h.
+- 🌡️ **Unités natives** : les valeurs sont reprises telles que fournies par l'API Infoclimat (°C, hPa, %, km/h, °, mm). Seules les données réellement mesurées par la station créent une entité.
 - 🏠 **Appareil Unifié** : Regroupement de toutes les entités sous un seul appareil représentant la station de mesure dans l'interface de Home Assistant.
 
 ---
@@ -41,7 +38,9 @@
 | **Pression atmosphérique** | hPa | Pression au niveau de la mer |
 | **Vent Moyen** | km/h & ° | Vitesse et direction du vent |
 | **Rafales de Vent** | km/h | Vitesse maximale sur 10 min |
-| **Pluie du jour** | mm | Précipitations cumulées et intensité horaire |
+| **Pluie du jour** | mm | Précipitations cumulées depuis minuit |
+| **Pluie (1h)** | mm | Précipitations sur la dernière heure |
+| **Intensité de pluie** | mm/h | Intensité instantanée des précipitations |
 | **Rayonnement Solaire** | W/m² | Irradiance globale |
 
 ---
