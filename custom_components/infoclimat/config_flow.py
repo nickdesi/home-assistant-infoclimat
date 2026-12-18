@@ -2,7 +2,7 @@
 from typing import Any
 import voluptuous as vol
 import aiohttp
-import async_timeout
+import asyncio
 
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
@@ -39,7 +39,7 @@ class InfoclimatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
             try:
-                async with async_timeout.timeout(10):
+                async with asyncio.timeout(10):
                     response = await session.get(test_url)
                     if response.status == 200:
                         text_response = await response.text()

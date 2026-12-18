@@ -1,0 +1,50 @@
+{
+  "status": "OK",
+  "errors": [],
+  "data": [],
+  "stations": [
+    {
+      "id": "000Z2",
+      "name": "Aouste-sur-Sye (Saint-Pierre)",
+      "latitude": 44.717,
+      "longitude": 5.055,
+      "elevation": 206,
+      "type": "static",
+      "license": {
+        "code": 1,
+        "license": "CC BY",
+        "url": "https://creativecommons.org/licenses/by/2.0/fr/",
+        "source": "infoclimat.fr",
+        "metadonnees": "https://www.infoclimat.fr/stations/metadonnees.php?id=000Z2"
+      }
+    }
+  ],
+  "metadata": {
+    "temperature": "temperature,degC",
+    "pression": "mean sea level pressure,hPa",
+    "humidite": "relative humidity,%",
+    "point_de_rosee": "dewpoint,degC",
+    "visibilite": "horizontal visibility,m",
+    "vent_moyen": "mean wind speed,km/h",
+    "vent_rafales": "wind gust,km/h",
+    "vent_direction": "wind direction,deg",
+    "pluie_3h": "precipitation over 3h,mm",
+    "pluie_1h": "precipitation over 1h,mm",
+    "neige_au_sol": "snow depth,cm",
+    "nebulosite": "Ncloud cover,octats",
+    "temps_omm": "present weather,http://www.infoclimat.fr/stations-meteo/ww.php"
+  },
+  "hourly": {
+    "_params": [
+      "temperature",
+      "pression",
+      "humidite",
+      "point_de_rosee",
+      "vent_moyen",
+      "vent_rafales",
+      "vent_direction",
+      "pluie_3h",
+      "pluie_1h"
+    ]
+  }
+}
